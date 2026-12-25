@@ -368,12 +368,16 @@ namespace Opc.Ua.Cloud.Publisher
 
         private async Task<Subscription> CreateSubscriptionAsync(ISession session, int publishingInterval)
         {
-            Subscription subscription = new Subscription(session.DefaultSubscription)
+            Subscription subscription = new Subscription(_app.Telemetry, new SubscriptionOptions
             {
                 PublishingInterval = publishingInterval,
+                KeepAliveCount = 10,
+                LifetimeCount = 1000,
+                Priority = byte.MaxValue,
+                PublishingEnabled = true,
                 MinLifetimeInterval = (uint)(session.SessionTimeout * 2), // set lifetime to 2x session timeout to avoid unintentional deletion of subscriptions in case of transient session disconnects
                 SequentialPublishing = true // process incoming notifications in order to avoid races with monitored item add/remove ("Publish response contains invalid MonitoredItem" warnings)
-            };
+            });
 
             // add needs to happen before create to set the Session property
             session.AddSubscription(subscription);

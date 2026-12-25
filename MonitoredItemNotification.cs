@@ -51,8 +51,7 @@ namespace Opc.Ua.Cloud.Publisher
         {
             try
             {
-                EventFieldList notification = e.NotificationValue as EventFieldList;
-                if (notification == null)
+                if (!(e.NotificationValue is EventFieldList notification))
                 {
                     return;
                 }
