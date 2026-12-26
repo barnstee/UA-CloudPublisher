@@ -166,7 +166,7 @@ Before deploying, review and adjust the following in the manifest to match your 
 
 Select **NATS** as the **Broker Type** on the configuration page. The other broker settings are used as follows:
 
-- **Broker URL**: the host name of the NATS server. To use the websocket transport, add the scheme, e.g. `wss://nats.example.com`.
+- **Broker URL**: the hostname of the NATS server. To use the websocket transport, add the scheme, e.g. `wss://nats.example.com`.
 - **Broker Port**: usually `4222`.
 - **Use TLS with Broker**: must match the NATS server configuration. It is enabled by default, while a default NATS server doesn't use TLS.
 - **Broker Username** and **Broker Password**: leave both empty for anonymous access. To use token authentication, leave the username empty and enter the token as the password.
