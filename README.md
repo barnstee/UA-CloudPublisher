@@ -1,6 +1,6 @@
 # UA Cloud Publisher
 
-A cross-platform OPC UA cloud publisher reference implementation leveraging OPC UA PubSub over MQTT and Kafka. It runs in a container image on standard Docker hosts or on Kubernetes and comes with an easy-to-use web user interface.
+A cross-platform OPC UA cloud publisher reference implementation leveraging OPC UA PubSub over MQTT, Kafka and NATS. It runs in a container image on standard Docker hosts or on Kubernetes and comes with an easy-to-use web user interface.
 
 ## Build Status
 
@@ -20,6 +20,7 @@ A cross-platform OPC UA cloud publisher reference implementation leveraging OPC 
   - [Running on Docker](#running-on-docker)
     - [Persisting Logs, Settings, Published Nodes and OPC UA Certificates](#persisting-logs-settings-published-nodes-and-opc-ua-certificates)
   - [Running on Kubernetes](#running-on-kubernetes)
+- [Using a NATS Broker](#using-a-nats-broker)
 - [Using the Alternative Broker](#using-the-alternative-broker)
 - [CloudEvents Metadata Messages](#cloudevents-metadata-messages)
 - [Optional Environment Variables](#optional-environment-variables)
@@ -42,11 +43,14 @@ A cross-platform OPC UA cloud publisher reference implementation leveraging OPC 
 - Uses OPC UA PubSub JSON encoding
 - Uses MQTT broker as publishing endpoint
 - Uses Kafka broker as publishing endpoint
+- Uses NATS broker as publishing endpoint
 - Support for multiple Kafka brokers for publishing (one for UA data, one more UA metadata)
 - Support for websockets transport with MQTT broker
+- Support for websockets transport with NATS broker
 - Support for username/password authentication for Kafka broker
 - Support for username/password authentication for MQTT broker
 - Support for certificate authentication for MQTT broker
+- Support for username/password, token and certificate authentication for NATS broker
 - Support for sending OPC UA metadata to an alternative broker
 - Support for sending the full OPC UA server's browse path of a published node to the broker
 - Support for reverse connects from OPC UA servers
@@ -158,15 +162,35 @@ Before deploying, review and adjust the following in the manifest to match your 
 - **OPC UA credentials**: the `OPCUA_USERNAME` and `OPCUA_PASSWORD` environment variables (used for connecting to OPC UA servers during GDS Server Push). See [Optional Environment Variables](#optional-environment-variables) for the full list of variables you can add here.
 - **Persistent storage**: the `settings`, `pki` and `logs` volumes persist configuration, OPC UA certificates and logs across pod restarts. The sample uses `hostPath` volumes pointing at `/mnt/c/K3s/PublisherConfig/...` (a K3s-on-Windows layout); change these paths — or replace them with `PersistentVolumeClaim`s — to suit your cluster.
 
+## Using a NATS Broker
+
+Select **NATS** as the **Broker Type** on the configuration page. The other broker settings are used as follows:
+
+- **Broker URL**: the host name of the NATS server. To use the websocket transport, add the scheme, e.g. `wss://nats.example.com`.
+- **Broker Port**: usually `4222`.
+- **Use TLS with Broker**: must match the NATS server configuration. It is enabled by default, while a default NATS server doesn't use TLS.
+- **Broker Username** and **Broker Password**: leave both empty for anonymous access. To use token authentication, leave the username empty and enter the token as the password.
+- **Topics**: these are NATS subjects, so use `.` as the separator. The command topic can contain the NATS wildcards `*` and `>`, e.g. `commands.>`.
+
+Commands are selected via the `Command` field of the payload, see [Sub-topics for Configuration from the Cloud](#sub-topics-for-configuration-from-the-cloud). The response is sent to the reply subject of the command, or to the **Broker Command Response Topic** if the command has none.
+
+Messages are published using core NATS and are confirmed by the server, but not by a JetStream stream. To persist them, create a JetStream stream for the configured topics on the NATS server.
+
 ## Using the Alternative Broker
 
-UA Cloud Publisher contains a second broker client that can be used to send OPC UA PubSub metadata to a second broker (via MQTT or Kafka).
+UA Cloud Publisher contains a second broker client that can be used to send OPC UA PubSub metadata to a second broker. MQTT, Kafka and NATS can be combined freely, i.e. **Broker Type** and **Alternative Broker Type** can each be set to any of the three.
+
+To use it, enable **Send OPC UA Metadata Messages** and **Use Alternative Broker For OPC UA Metadata Messages** on the configuration page.
+
+The alternative broker has its own URL, port, username, password, TLS, SAS token and certificate options. Only the custom client certificate file is shared by both brokers. The TLS, SAS token and certificate options don't apply to Kafka, which always uses SASL/PLAIN over TLS.
+
+Broker certificates are always validated unless **Allow Untrusted Broker Certificate** (or its alternative broker equivalent) is enabled, including when a certificate is used for authentication with the broker.
 
 ## CloudEvents Metadata Messages
 
 By default, OPC UA metadata messages (`ua-metadata`) are published with the standard OPC UA PubSub JSON NetworkMessage header. Alternatively, you can enable the **Use CloudEvents header for metadata messages** option on the configuration page to publish metadata messages as [CloudEvents](https://cloudevents.io/) instead, following the [CloudEvents OPC UA extension](https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/opcua.md).
 
-When enabled, metadata messages use the CloudEvents binary content mode: the message payload contains only the OPC UA `DataSetMetaData`, and the header information is mapped to CloudEvents context attributes that are carried as transport headers (MQTT user properties, or Kafka `ce_`-prefixed headers):
+When enabled, metadata messages use the CloudEvents binary content mode: the message payload contains only the OPC UA `DataSetMetaData`, and the header information is mapped to CloudEvents context attributes that are carried as transport headers (MQTT user properties, Kafka `ce_`-prefixed headers or NATS `ce-`-prefixed headers):
 
 | CloudEvents attribute | Value                            |
 | --------------------- | -------------------------------- |

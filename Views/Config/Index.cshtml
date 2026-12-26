@@ -12,9 +12,9 @@
 </div>
 
 <div class="app-card">
-    <h3 class="card-title"><i class="fas fa-file-upload"></i> Custom MQTT Client Certificate</h3>
+    <h3 class="card-title"><i class="fas fa-file-upload"></i> Custom MQTT/NATS Client Certificate</h3>
     <p class="card-subtitle">
-        By default, the OPC UA client cert is also used as the MQTT client cert. A custom MQTT client cert can be loaded here.
+        By default, the OPC UA client cert is also used as the MQTT/NATS client cert. A custom MQTT/NATS client cert can be loaded here.
     </p>
     <form method="post" enctype="multipart/form-data" asp-controller="Config" asp-action="LocalCertOpen">
         <p>
@@ -48,11 +48,11 @@
             @Html.TextBox("UAIssuerCertExpiry", @Model.UAIssuerCertExpiry, new { @class = "modern-input", @readonly = "readonly" })
         </p>
         <p>
-            MQTT Client Certificate Thumbprint
+            MQTT/NATS Client Certificate Thumbprint
             @Html.TextBox("MQTTClientCertThumbprint", @Model.MQTTClientCertThumbprint, new { @class = "modern-input", @readonly = "readonly" })
         </p>
         <p>
-            MQTT Client Certificate Expiry
+            MQTT/NATS Client Certificate Expiry
             @Html.TextBox("MQTTClientCertExpiry", @Model.MQTTClientCertExpiry, new { @class = "modern-input", @readonly = "readonly" })
         </p>
     </div>
@@ -63,6 +63,10 @@
         <p>
             Publisher Name (<b>required</b>)
             @Html.TextBox("PublisherName", @Model.PublisherName, new { @class = "modern-input" })
+        </p>
+        <p>
+            Broker Type (<b>required</b>)
+            @Html.DropDownList("BrokerType", Html.GetEnumSelectList<BrokerType>(), new { @class = "modern-input" })
         </p>
         <p>
             Broker URL (<b>required</b>)
@@ -86,9 +90,6 @@
         </p>
         <p>
             <label>@Html.CheckBox("UseTLS", @Model.UseTLS) Use TLS with Broker (when switching off TLS, you will most likely also need to update the Broker Port)</label>
-        </p>
-        <p>
-            <label>@Html.CheckBox("UseKafka", @Model.UseKafka) Use Kafka</label>
         </p>
         <p>
             <label>@Html.CheckBox("CreateBrokerSASToken", @Model.CreateBrokerSASToken) Create Broker SAS Token</label>
@@ -133,9 +134,6 @@
             <label>@Html.CheckBox("UseCloudEventsMetadataHeader", @Model.UseCloudEventsMetadataHeader) Use CloudEvents header for metadata messages (instead of OPC UA PubSub NetworkMessage header, see <a href="https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/opcua.md" target="_blank" rel="noopener">here</a>)</label>
         </p>
         <p>
-            <label>@Html.CheckBox("UseAltBrokerForMetadata", @Model.UseAltBrokerForMetadata) Use Alternative Broker For OPC UA Metadata Messages</label>
-        </p>
-        <p>
             <label>@Html.CheckBox("SendUAStatus", @Model.SendUAStatus) Send OPC UA Status Messages</label>
         </p>
         <p>
@@ -149,6 +147,13 @@
     <div class="app-card">
         <h3 class="card-title"><i class="fas fa-server"></i> Alternative Broker &amp; Metadata</h3>
 
+        <p>
+            <label>@Html.CheckBox("UseAltBrokerForMetadata", @Model.UseAltBrokerForMetadata) Use Alternative Broker For OPC UA Metadata Messages (requires "Send OPC UA Metadata Messages" above)</label>
+        </p>
+        <p>
+            Alternative Broker Type
+            @Html.DropDownList("AltBrokerType", Html.GetEnumSelectList<BrokerType>(), new { @class = "modern-input" })
+        </p>
         <p>
             Alternative Broker URL
             @Html.TextBox("AltBrokerUrl", @Model.AltBrokerUrl, new { @class = "modern-input" })
@@ -166,7 +171,19 @@
             @Html.Password("AltBrokerPassword", @Model.AltBrokerPassword, new { @class = "modern-input" })
         </p>
         <p>
-            <label>@Html.CheckBox("UseKafkaForAlt", @Model.UseKafkaForAlt) Use Kafka for Alternative Broker</label>
+            <label>@Html.CheckBox("AltUseTLS", @Model.AltUseTLS) Use TLS with Alternative Broker</label>
+        </p>
+        <p>
+            <label>@Html.CheckBox("AltCreateBrokerSASToken", @Model.AltCreateBrokerSASToken) Create Alternative Broker SAS Token</label>
+        </p>
+        <p>
+            <label>@Html.CheckBox("AltAllowUntrustedBrokerCertificate", @Model.AltAllowUntrustedBrokerCertificate) Allow Untrusted Alternative Broker Certificate</label>
+        </p>
+        <p>
+            <label>@Html.CheckBox("AltUseUACertAuth", @Model.AltUseUACertAuth) Use OPC UA certificate for authentication with Alternative Broker</label>
+        </p>
+        <p>
+            <label>@Html.CheckBox("AltUseCustomCertAuth", @Model.AltUseCustomCertAuth) Use custom certificate for authentication with Alternative Broker (loaded above)</label>
         </p>
     </div>
 

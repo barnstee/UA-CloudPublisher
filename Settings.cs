@@ -2,7 +2,10 @@
 {
     using Microsoft.Extensions.Logging;
     using Newtonsoft.Json;
+    using Newtonsoft.Json.Converters;
+    using Newtonsoft.Json.Linq;
     using Opc.Ua.Cloud.Publisher.Interfaces;
+    using Opc.Ua.Cloud.Publisher.Models;
     using System;
     using System.IO;
     using System.Text;
@@ -14,7 +17,7 @@
             // needed for serialization
         }
 
-        public delegate IBrokerClient BrokerResolver(string key);
+        public delegate IBrokerClient BrokerResolver(BrokerType brokerType);
 
         private static Settings _instance = null;
         private static object _instanceLock = new object();
@@ -63,13 +66,24 @@
                 }
 
                 byte[] settingsFile = File.ReadAllBytes(settingsFilePath);
-                Settings loaded = JsonConvert.DeserializeObject<Settings>(Encoding.UTF8.GetString(settingsFile));
+                string settingsJson = Encoding.UTF8.GetString(settingsFile);
+                Settings loaded = JsonConvert.DeserializeObject<Settings>(settingsJson);
                 if (loaded == null)
                 {
                     logger.LogError("Settings file was empty or invalid; using defaults.");
                     Settings newInstance = new Settings();
                     newInstance.Save();
                     return newInstance;
+                }
+
+                // settings files written before the alt broker got its own security options used the primary's for both
+                if (!JObject.Parse(settingsJson).ContainsKey(nameof(AltUseTLS)))
+                {
+                    loaded.AltUseTLS = loaded.UseTLS;
+                    loaded.AltAllowUntrustedBrokerCertificate = loaded.AllowUntrustedBrokerCertificate;
+                    loaded.AltCreateBrokerSASToken = loaded.CreateBrokerSASToken;
+                    loaded.AltUseUACertAuth = loaded.UseUACertAuth;
+                    loaded.AltUseCustomCertAuth = loaded.UseCustomCertAuth;
                 }
 
                 return loaded;
@@ -158,9 +172,36 @@
 
         public uint BrokerMessageSize { get; set; } = HubMessageSizeMax;
 
-        public bool UseKafka { get; set; } = false;
+        [JsonConverter(typeof(StringEnumConverter))]
+        public BrokerType BrokerType { get; set; } = BrokerType.MQTT;
 
-        public bool UseKafkaForAlt { get; set; } = false;
+        [JsonConverter(typeof(StringEnumConverter))]
+        public BrokerType AltBrokerType { get; set; } = BrokerType.MQTT;
+
+        // Read-only support for settings files written before the broker type became selectable.
+        [JsonProperty("UseKafka")]
+        private bool LegacyUseKafka
+        {
+            set
+            {
+                if (value)
+                {
+                    BrokerType = BrokerType.Kafka;
+                }
+            }
+        }
+
+        [JsonProperty("UseKafkaForAlt")]
+        private bool LegacyUseKafkaForAlt
+        {
+            set
+            {
+                if (value)
+                {
+                    AltBrokerType = BrokerType.Kafka;
+                }
+            }
+        }
 
         public bool CreateBrokerSASToken { get; set; } = false;
 
@@ -174,6 +215,23 @@
         public bool UseUACertAuth { get; set; } = false;
 
         public bool UseCustomCertAuth { get; set; } = false;
+
+        public bool AltUseTLS { get; set; } = true;
+
+        public bool AltAllowUntrustedBrokerCertificate { get; set; } = false;
+
+        public bool AltCreateBrokerSASToken { get; set; } = false;
+
+        public bool AltUseUACertAuth { get; set; } = false;
+
+        public bool AltUseCustomCertAuth { get; set; } = false;
+
+        public BrokerSecurityOptions GetBrokerSecurityOptions(bool isAlt)
+        {
+            return isAlt
+                ? new BrokerSecurityOptions(AltUseTLS, AltAllowUntrustedBrokerCertificate, AltCreateBrokerSASToken, AltUseUACertAuth, AltUseCustomCertAuth)
+                : new BrokerSecurityOptions(UseTLS, AllowUntrustedBrokerCertificate, CreateBrokerSASToken, UseUACertAuth, UseCustomCertAuth);
+        }
 
         public bool UseReverseConnect { get; set; } = false;
 

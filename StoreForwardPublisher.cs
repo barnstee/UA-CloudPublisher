@@ -35,14 +35,7 @@
 
             Diagnostics.Singleton.Info.StoredMessagesCount = Directory.GetFiles(_pathToStore).Length;
 
-            if (Settings.Instance.UseKafka)
-            {
-                _client = brokerResolver("Kafka");
-            }
-            else
-            {
-                _client = brokerResolver("MQTT");
-            }
+            _client = brokerResolver(Settings.Instance.BrokerType);
         }
 
         public void ApplyNewClient(IBrokerClient client)

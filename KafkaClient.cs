@@ -24,8 +24,12 @@ public class KafkaClient : IBrokerClient
     // Periodic liveness probe: catches "broker came back" while we are idle.
     private static readonly TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HealthCheckTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ConnectRetryInterval = TimeSpan.FromSeconds(5);
     private Timer _healthCheckTimer;
     private int _healthCheckInFlight;
+
+    // Guards activating a producer in the background against a concurrent disconnect.
+    private readonly object _connectionLock = new object();
 
     public KafkaClient(ILoggerFactory loggerFactory, ICommandProcessor commandProcessor)
     {
@@ -34,8 +38,14 @@ public class KafkaClient : IBrokerClient
     }
 
     // Updates the diagnostics flag for the given broker (primary vs alt) and logs transitions.
-    private void SetBrokerConnected(bool isAlt, bool connected, string reason)
+    private void SetBrokerConnected(IProducer<Null, string> producer, bool isAlt, bool connected, string reason)
     {
+        // ignore producers that are not in use (yet or anymore), another broker may own the flag by now
+        if (!ReferenceEquals(producer, isAlt ? _altProducer : _producer))
+        {
+            return;
+        }
+
         bool previous = isAlt
             ? Diagnostics.Singleton.Info.ConnectedToAltBroker
             : Diagnostics.Singleton.Info.ConnectedToBroker;
@@ -54,7 +64,7 @@ public class KafkaClient : IBrokerClient
             string label = isAlt ? "alt Kafka broker" : "Kafka broker";
             if (connected)
             {
-                _logger.LogInformation($"Connection to {label} restored ({reason}).");
+                _logger.LogInformation($"Connection to {label} established ({reason}).");
             }
             else
             {
@@ -86,7 +96,7 @@ public class KafkaClient : IBrokerClient
 
             if (isDisconnect)
             {
-                SetBrokerConnected(isAlt, false, $"{error.Code}: {error.Reason}");
+                SetBrokerConnected(producer, isAlt, false, $"{error.Code}: {error.Reason}");
             }
             else
             {
@@ -103,11 +113,11 @@ public class KafkaClient : IBrokerClient
         {
             await producer.ProduceAsync(topic, message, _cancellationTokenSource.Token).ConfigureAwait(false);
 
-            SetBrokerConnected(isAlt, true, "publish succeeded");
+            SetBrokerConnected(producer, isAlt, true, "publish succeeded");
         }
         catch (ProduceException<Null, string> ex)
         {
-            SetBrokerConnected(isAlt, false, $"publish failed: {ex.Error.Code} - {ex.Error.Reason}");
+            SetBrokerConnected(producer, isAlt, false, $"publish failed: {ex.Error.Code} - {ex.Error.Reason}");
 
             throw;
         }
@@ -166,15 +176,15 @@ public class KafkaClient : IBrokerClient
 
             bool healthy = metadata?.Brokers != null && metadata.Brokers.Count > 0;
 
-            SetBrokerConnected(isAlt, healthy, healthy ? "health check ok" : "health check returned no brokers");
+            SetBrokerConnected(producer, isAlt, healthy, healthy ? "health check ok" : "health check returned no brokers");
         }
         catch (KafkaException ex)
         {
-            SetBrokerConnected(isAlt, false, $"health check failed: {ex.Error.Code} - {ex.Error.Reason}");
+            SetBrokerConnected(producer, isAlt, false, $"health check failed: {ex.Error.Code} - {ex.Error.Reason}");
         }
         catch (Exception ex)
         {
-            SetBrokerConnected(isAlt, false, $"health check failed: {ex.Message}");
+            SetBrokerConnected(producer, isAlt, false, $"health check failed: {ex.Message}");
         }
     }
 
@@ -215,204 +225,196 @@ public class KafkaClient : IBrokerClient
         }
     }
 
-    public async Task ConnectAsync(bool altBroker = false)
+    public Task DisconnectAsync()
     {
-        try
+        IProducer<Null, string> producer;
+        IProducer<Null, string> altProducer;
+        IConsumer<Ignore, byte[]> consumer;
+
+        lock (_connectionLock)
         {
-            if (altBroker)
-            {
-                // only (re)build the alt-broker producer; leave primary producer/consumer alone
-                if (_altProducer != null)
-                {
-                    _altProducer.Flush();
-                    _altProducer.Dispose();
-                    _altProducer = null;
-
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
-                }
-
-                if (string.IsNullOrEmpty(Settings.Instance.AltBrokerUrl))
-                {
-                    _logger.LogError("Alt broker URL not configured. Cannot connect to alt broker!");
-
-                    return;
-                }
-
-                var altConfig = new ProducerConfig
-                {
-                    BootstrapServers = Settings.Instance.AltBrokerUrl + ":" + Settings.Instance.AltBrokerPort,
-                    MessageTimeoutMs = 10000,
-                    SecurityProtocol = SecurityProtocol.SaslSsl,
-                    SaslMechanism = SaslMechanism.Plain,
-                    SaslUsername = Settings.Instance.AltBrokerUsername,
-                    SaslPassword = Settings.Instance.AltBrokerPassword,
-                    MessageSendMaxRetries = 2,
-                    RetryBackoffMs = 100,
-                    EnableIdempotence = true,
-                    MaxInFlight = 5
-                };
-
-                _altProducer = new ProducerBuilder<Null, string>(altConfig)
-                    .SetErrorHandler(BuildProducerErrorHandler(isAlt: true))
-                    .Build();
-
-                if (VerifyBrokerConnection(_altProducer, "alt Kafka broker"))
-                {
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = true;
-
-                    _logger.LogInformation("Connected to alt Kafka broker.");
-                }
-                else
-                {
-                    _altProducer.Dispose();
-                    _altProducer = null;
-
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
-
-                    _logger.LogError("Could not verify connection to alt Kafka broker.");
-                }
-
-                EnsureHealthCheckTimerStarted();
-
-                return;
-            }
-
-            // primary broker (re)connect: cancel any pending primary operations
+            // cancel any pending operations, including connects that are retried in the background
             _cancellationTokenSource.Cancel();
             _cancellationTokenSource.Dispose();
             _cancellationTokenSource = new CancellationTokenSource();
 
-            // disconnect if still connected
-            if (_producer != null)
-            {
-                _producer.Flush();
-                _producer.Dispose();
-                _producer = null;
+            producer = _producer;
+            altProducer = _altProducer;
+            consumer = _consumer;
 
+            _producer = null;
+            _altProducer = null;
+            _consumer = null;
+        }
+
+        try
+        {
+            if (producer != null)
+            {
                 Diagnostics.Singleton.Info.ConnectedToBroker = false;
+
+                producer.Flush();
+                producer.Dispose();
             }
 
-            if (_altProducer != null)
+            if (altProducer != null)
             {
-                _altProducer.Flush();
-                _altProducer.Dispose();
-                _altProducer = null;
-
                 Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
+
+                altProducer.Flush();
+                altProducer.Dispose();
             }
 
-            if (_consumer != null)
+            if (consumer != null)
             {
-                _consumer.Close();
-                _consumer.Dispose();
-                _consumer = null;
+                consumer.Close();
+                consumer.Dispose();
             }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"Error while disconnecting from Kafka broker: {ex.Message}");
+        }
 
-            if (string.IsNullOrEmpty(Settings.Instance.BrokerUrl))
-            {
-                // no broker URL configured = nothing to connect to!
-                _logger.LogError("Broker URL not configured. Cannot connect to broker!");
-                return;
-            }
+        return Task.CompletedTask;
+    }
 
-            // create Kafka client
+    public async Task ConnectAsync(bool altBroker = false)
+    {
+        // disconnect if still connected
+        await DisconnectAsync().ConfigureAwait(false);
+
+        OpenProducer(altBroker);
+
+        // when the alt broker is used for metadata and is also a Kafka broker, this instance owns both producers
+        if (!altBroker && Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.AltBrokerType == BrokerType.Kafka)
+        {
+            OpenProducer(isAlt: true);
+        }
+
+        EnsureHealthCheckTimerStarted();
+    }
+
+    private void OpenProducer(bool isAlt)
+    {
+        string label = isAlt ? "alt Kafka broker" : "Kafka broker";
+        string brokerUrl = isAlt ? Settings.Instance.AltBrokerUrl : Settings.Instance.BrokerUrl;
+
+        if (string.IsNullOrEmpty(brokerUrl))
+        {
+            // no broker URL configured = nothing to connect to!
+            _logger.LogError($"Broker URL not configured. Cannot connect to {label}!");
+            return;
+        }
+
+        try
+        {
+            CancellationToken cancellationToken = _cancellationTokenSource.Token;
+
             var config = new ProducerConfig
             {
-                BootstrapServers = Settings.Instance.BrokerUrl + ":" + Settings.Instance.BrokerPort,
+                BootstrapServers = brokerUrl + ":" + (isAlt ? Settings.Instance.AltBrokerPort : Settings.Instance.BrokerPort),
                 MessageTimeoutMs = 10000,
                 SecurityProtocol = SecurityProtocol.SaslSsl,
                 SaslMechanism = SaslMechanism.Plain,
-                SaslUsername = Settings.Instance.BrokerUsername,
-                SaslPassword = Settings.Instance.BrokerPassword,
+                SaslUsername = isAlt ? Settings.Instance.AltBrokerUsername : Settings.Instance.BrokerUsername,
+                SaslPassword = isAlt ? Settings.Instance.AltBrokerPassword : Settings.Instance.BrokerPassword,
                 MessageSendMaxRetries = 2, // Reduce internal retries to fail fast and let store-and-forward handle it
                 RetryBackoffMs = 100,
                 EnableIdempotence = true, // Enable idempotence for exactly-once semantics
                 MaxInFlight = 5 // Limit in-flight requests to prevent ordering issues during retries
             };
 
-            _producer = new ProducerBuilder<Null, string>(config)
-                .SetErrorHandler(BuildProducerErrorHandler(isAlt: false))
+            IProducer<Null, string> producer = new ProducerBuilder<Null, string>(config)
+                .SetErrorHandler(BuildProducerErrorHandler(isAlt))
                 .Build();
 
-            if (VerifyBrokerConnection(_producer, "Kafka broker"))
+            if (VerifyBrokerConnection(producer, label))
             {
-                Diagnostics.Singleton.Info.ConnectedToBroker = true;
+                ActivateProducer(producer, isAlt, cancellationToken);
             }
             else
             {
-                _producer.Dispose();
-                _producer = null;
+                _logger.LogError($"Could not connect to {label}, retrying in the background.");
 
-                Diagnostics.Singleton.Info.ConnectedToBroker = false;
-
-                _logger.LogError("Could not verify connection to Kafka broker.");
-                return;
+                // not awaited, as Startup waits for us before starting the telemetry engine
+                _ = Task.Run(() => RetryConnectAsync(producer, isAlt, label, cancellationToken));
             }
-
-            if (Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.UseKafkaForAlt)
-            {
-                var altConfig = new ProducerConfig
-                {
-                    BootstrapServers = Settings.Instance.AltBrokerUrl + ":" + Settings.Instance.AltBrokerPort,
-                    MessageTimeoutMs = 10000,
-                    SecurityProtocol = SecurityProtocol.SaslSsl,
-                    SaslMechanism = SaslMechanism.Plain,
-                    SaslUsername = Settings.Instance.AltBrokerUsername,
-                    SaslPassword = Settings.Instance.AltBrokerPassword,
-                    MessageSendMaxRetries = 2,
-                    RetryBackoffMs = 100,
-                    EnableIdempotence = true,
-                    MaxInFlight = 5
-                };
-
-                _altProducer = new ProducerBuilder<Null, string>(altConfig)
-                    .SetErrorHandler(BuildProducerErrorHandler(isAlt: true))
-                    .Build();
-
-                if (VerifyBrokerConnection(_altProducer, "alt Kafka broker"))
-                {
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = true;
-                }
-                else
-                {
-                    _altProducer.Dispose();
-                    _altProducer = null;
-
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
-
-                    _logger.LogError("Could not verify connection to alt Kafka broker (metadata path).");
-                }
-            }
-
-            if (!string.IsNullOrEmpty(Settings.Instance.BrokerCommandTopic))
-            {
-                var conf = new ConsumerConfig
-                {
-                    GroupId = Settings.Instance.PublisherName,
-                    BootstrapServers = Settings.Instance.BrokerUrl + ":" + Settings.Instance.BrokerPort,
-                    AutoOffsetReset = AutoOffsetReset.Earliest,
-                    SecurityProtocol = SecurityProtocol.SaslSsl,
-                    SaslMechanism = SaslMechanism.Plain,
-                    SaslUsername = Settings.Instance.BrokerUsername,
-                    SaslPassword = Settings.Instance.BrokerPassword
-                };
-
-                _consumer = new ConsumerBuilder<Ignore, byte[]>(conf).Build();
-
-                _consumer.Subscribe(Settings.Instance.BrokerCommandTopic);
-
-                // start background task to handle incoming commands
-                _ = Task.Run(async () => await HandleCommandAsync().ConfigureAwait(false));
-            }
-
-            EnsureHealthCheckTimerStarted();
-
-            _logger.LogInformation("Connected to Kafka broker.");
         }
         catch (Exception ex)
         {
-            _logger.LogCritical("Failed to connect to Kafka broker: " + ex.Message);
+            _logger.LogCritical($"Failed to connect to {label}: {ex.Message}");
         }
+    }
+
+    // The producer is only put to use once the broker was reached. Until then, publishing fails immediately
+    // and store-and-forward takes over, instead of every message waiting for its timeout.
+    private async Task RetryConnectAsync(IProducer<Null, string> producer, bool isAlt, string label, CancellationToken cancellationToken)
+    {
+        try
+        {
+            do
+            {
+                await Task.Delay(ConnectRetryInterval, cancellationToken).ConfigureAwait(false);
+            }
+            while (!VerifyBrokerConnection(producer, label));
+
+            ActivateProducer(producer, isAlt, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            producer.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogCritical($"Failed to connect to {label}: {ex.Message}");
+        }
+    }
+
+    private void ActivateProducer(IProducer<Null, string> producer, bool isAlt, CancellationToken cancellationToken)
+    {
+        lock (_connectionLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (isAlt)
+            {
+                _altProducer = producer;
+            }
+            else
+            {
+                _producer = producer;
+            }
+
+            SetBrokerConnected(producer, isAlt, true, "connect succeeded");
+
+            if (!isAlt && !string.IsNullOrEmpty(Settings.Instance.BrokerCommandTopic))
+            {
+                StartCommandConsumer(cancellationToken);
+            }
+        }
+    }
+
+    private void StartCommandConsumer(CancellationToken cancellationToken)
+    {
+        var conf = new ConsumerConfig
+        {
+            GroupId = Settings.Instance.PublisherName,
+            BootstrapServers = Settings.Instance.BrokerUrl + ":" + Settings.Instance.BrokerPort,
+            AutoOffsetReset = AutoOffsetReset.Earliest,
+            SecurityProtocol = SecurityProtocol.SaslSsl,
+            SaslMechanism = SaslMechanism.Plain,
+            SaslUsername = Settings.Instance.BrokerUsername,
+            SaslPassword = Settings.Instance.BrokerPassword
+        };
+
+        IConsumer<Ignore, byte[]> consumer = new ConsumerBuilder<Ignore, byte[]>(conf).Build();
+        _consumer = consumer;
+
+        consumer.Subscribe(Settings.Instance.BrokerCommandTopic);
+
+        // start background task to handle incoming commands
+        _ = Task.Run(async () => await HandleCommandAsync(consumer, cancellationToken).ConfigureAwait(false));
     }
 
     public async Task PublishAsync(byte[] payload)
@@ -456,7 +458,7 @@ public class KafkaClient : IBrokerClient
             Value = Encoding.UTF8.GetString(payload)
         };
 
-        if (Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.UseKafkaForAlt)
+        if (Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.AltBrokerType == BrokerType.Kafka)
         {
             if (_altProducer == null)
             {
@@ -493,9 +495,9 @@ public class KafkaClient : IBrokerClient
     }
 
     // handles all incoming commands form the cloud
-    private async Task HandleCommandAsync()
+    private async Task HandleCommandAsync(IConsumer<Ignore, byte[]> consumer, CancellationToken cancellationToken)
     {
-        while (!_cancellationTokenSource.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested)
         {
             ResponseModel response = new()
             {
@@ -504,7 +506,7 @@ public class KafkaClient : IBrokerClient
 
             try
             {
-                ConsumeResult<Ignore, byte[]> result = _consumer.Consume(_cancellationTokenSource.Token);
+                ConsumeResult<Ignore, byte[]> result = consumer.Consume(cancellationToken);
 
                 string requestPayload = Encoding.UTF8.GetString(result.Message.Value);
                 _logger.LogInformation($"Received method call with topic: {result.Topic} and payload: {requestPayload}");
@@ -559,7 +561,7 @@ public class KafkaClient : IBrokerClient
             }
             catch (Exception ex)
             {
-                if (ex is OperationCanceledException)
+                if (ex is OperationCanceledException || cancellationToken.IsCancellationRequested)
                 {
                     break;
                 }

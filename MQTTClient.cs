@@ -12,8 +12,8 @@
     using System.Buffers;
     using System.Collections.Generic;
     using System.Globalization;
-    using System.IO;
     using System.Linq;
+    using System.Net.Security;
     using System.Security.Cryptography;
     using System.Security.Cryptography.X509Certificates;
     using System.Text;
@@ -58,93 +58,92 @@
         public class MqttClientCertificatesProvider : IMqttClientCertificatesProvider
         {
             private readonly IUAApplication _uAApplication;
+            private readonly bool _useCustomCert;
 
-            public MqttClientCertificatesProvider(IUAApplication uAApplication)
+            public MqttClientCertificatesProvider(IUAApplication uAApplication, bool useCustomCert)
             {
                 _uAApplication = uAApplication;
+                _useCustomCert = useCustomCert;
             }
 
             X509CertificateCollection IMqttClientCertificatesProvider.GetCertificates()
             {
-                X509Certificate2 appCert = null;
-                if (Settings.Instance.UseCustomCertAuth)
-                {
-                    string filePath = Path.Combine(Directory.GetCurrentDirectory(), "customclientcert");
+                return new X509CertificateCollection() { BrokerClientCertificate.Load(_uAApplication, _useCustomCert) };
+            }
+        }
 
-                    // try PFX first, then fall back to a plain certificate file
-                    try
-                    {
-                        appCert = X509CertificateLoader.LoadPkcs12FromFile(filePath, string.Empty);
-                    }
-                    catch
-                    {
-                        appCert = X509CertificateLoader.LoadCertificateFromFile(filePath);
-                    }
-                }
-                else
+        public async Task DisconnectAsync()
+        {
+            IMqttClient client = _client;
+            IMqttClient altClient = _altClient;
+
+            // clear the fields first, so that the disconnect handlers of the old clients don't try to reconnect
+            _client = null;
+            _altClient = null;
+
+            _cancellationTokenSource.Cancel();
+            _cancellationTokenSource.Dispose();
+            _cancellationTokenSource = new CancellationTokenSource();
+
+            if (client != null)
+            {
+                await CloseClientAsync(client).ConfigureAwait(false);
+                SetConnected(false);
+            }
+
+            // tear down any existing alt metadata client (owned by the primary instance)
+            if (altClient != null)
+            {
+                await CloseClientAsync(altClient).ConfigureAwait(false);
+                Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
+            }
+        }
+
+        private async Task CloseClientAsync(IMqttClient client)
+        {
+            try
+            {
+                if (client.IsConnected)
                 {
-                    using var certificate = CertificateIdentifierResolver.ResolveAsync(
-                        _uAApplication.UAApplicationInstance.ApplicationConfiguration.SecurityConfiguration.ApplicationCertificate,
-                        needPrivateKey: true,
-                        telemetry: _uAApplication.Telemetry).GetAwaiter().GetResult()
-                        ?? throw new InvalidOperationException("The OPC UA application certificate could not be resolved.");
-                    appCert = certificate.AsX509Certificate2();
+                    await client.DisconnectAsync().ConfigureAwait(false);
                 }
 
-                if (appCert == null)
-                {
-                    throw new Exception($"Cannot access OPC UA application certificate!");
-                }
-
-                return new X509CertificateCollection() { appCert };
+                client.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning($"Error while disconnecting from MQTT broker: {ex.Message}");
             }
         }
 
         public async Task ConnectAsync(bool altBroker = false)
         {
+            // disconnect if still connected
+            await DisconnectAsync().ConfigureAwait(false);
+
             _isAltBroker = altBroker;
 
+            await ConnectClientAsync(altBroker).ConfigureAwait(false);
+
+            // when the alt broker is used for metadata and is the same kind (MQTT) as the primary broker,
+            // connect a dedicated client to it here, even if the primary broker isn't reachable (yet)
+            if (!altBroker && Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.AltBrokerType == BrokerType.MQTT)
+            {
+                try
+                {
+                    await ConnectAltMetadataClientAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical("Failed to connect to alt MQTT broker: " + ex.Message);
+                }
+            }
+        }
+
+        private async Task ConnectClientAsync(bool altBroker)
+        {
             try
             {
-                // disconnect if still connected
-                if (_client != null)
-                {
-                    if (_client.IsConnected)
-                    {
-                        await _client.DisconnectAsync().ConfigureAwait(false);
-                    }
-
-                    _client.Dispose();
-                    _client = null;
-
-                    _cancellationTokenSource.Cancel();
-                    _cancellationTokenSource.Dispose();
-                    _cancellationTokenSource = new CancellationTokenSource();
-
-                    if (altBroker)
-                    {
-                        Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
-                    }
-                    else
-                    {
-                        Diagnostics.Singleton.Info.ConnectedToBroker = false;
-                    }
-                }
-
-                // tear down any existing alt metadata client (owned by the primary instance)
-                if (_altClient != null)
-                {
-                    if (_altClient.IsConnected)
-                    {
-                        await _altClient.DisconnectAsync().ConfigureAwait(false);
-                    }
-
-                    _altClient.Dispose();
-                    _altClient = null;
-
-                    Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
-                }
-
                 // read our settings
                 string brokerUrl = altBroker ? Settings.Instance.AltBrokerUrl : Settings.Instance.BrokerUrl;
                 uint brokerPort = altBroker ? Settings.Instance.AltBrokerPort : Settings.Instance.BrokerPort;
@@ -163,7 +162,7 @@
                 _client = new MqttClientFactory().CreateMqttClient();
                 _client.ApplicationMessageReceivedAsync += msg => HandleMessageAsync(msg);
 
-                MqttClientOptionsBuilder clientOptions = BuildClientOptions(brokerUrl, brokerPort, username, password);
+                MqttClientOptionsBuilder clientOptions = BuildClientOptions(altBroker, brokerUrl, brokerPort, username, password);
 
                 // capture this specific client + cancellation token so the reconnect loop below only ever
                 // manages this connection attempt and stops once the client is replaced or shut down
@@ -206,17 +205,10 @@
                     }
 
                     _logger.LogInformation("Connected to MQTT broker.");
-
-                    // when the alt broker is used for metadata and is the same kind (MQTT) as the primary broker,
-                    // connect a dedicated client to it here (mirrors the Kafka client's alt producer)
-                    if (!altBroker && Settings.Instance.UseAltBrokerForMetadata && !Settings.Instance.UseKafkaForAlt)
-                    {
-                        await ConnectAltMetadataClientAsync().ConfigureAwait(false);
-                    }
                 }
                 catch (MqttCommunicationException ex)
                 {
-                    _logger.LogCritical($"Failed to connect with reason {ex.HResult} and message: {ex.Message}");
+                    _logger.LogCritical($"Failed to connect with reason {ex.HResult} and message: {ex.GetBaseException().Message}");
                     if ((ex.Data != null) && (ex.Data.Count > 0))
                     {
                         foreach (var prop in ex.Data)
@@ -343,7 +335,7 @@
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning($"Reconnect to {label} failed: {ex.Message}. Retrying in 5 seconds...");
+                        _logger.LogWarning($"Reconnect to {label} failed: {ex.GetBaseException().Message}. Retrying in 5 seconds...");
                     }
                 }
 
@@ -385,12 +377,23 @@
                 tlsOptions.ClientCertificatesProvider = certificatesProvider;
             }
 
-            if (allowUntrusted)
-            {
-                tlsOptions.CertificateValidationHandler = _ => true;
-            }
+            // MQTTnet checks for revoked certificates and by default also rejects those whose revocation status can't
+            // be determined, e.g. as private CAs usually don't publish a revocation list
+            tlsOptions.CertificateValidationHandler = allowUntrusted ? _ => true : IsTrustedCertificate;
 
             return tlsOptions;
+        }
+
+        private static bool IsTrustedCertificate(MqttClientCertificateValidationEventArgs args)
+        {
+            if (args.SslPolicyErrors == SslPolicyErrors.None)
+            {
+                return true;
+            }
+
+            return args.SslPolicyErrors == SslPolicyErrors.RemoteCertificateChainErrors
+                && args.Chain.ChainStatus.Length > 0
+                && args.Chain.ChainStatus.All(status => status.Status is X509ChainStatusFlags.RevocationStatusUnknown or X509ChainStatusFlags.OfflineRevocation);
         }
 
         // Builds the MQTT client options for the given broker, applying the same SAS-token, TLS, WebSocket and
@@ -398,13 +401,14 @@
         // clientIdSuffix must be non-empty for any additional (e.g. alt broker) connection: MQTT requires a unique
         // client ID per connection, otherwise the broker disconnects the previously connected client (seen as a
         // "NormalDisconnection" flapping loop between the primary and alt connections).
-        private MqttClientOptionsBuilder BuildClientOptions(string brokerUrl, uint brokerPort, string username, string password, string clientIdSuffix = "")
+        private MqttClientOptionsBuilder BuildClientOptions(bool isAlt, string brokerUrl, uint brokerPort, string username, string password, string clientIdSuffix = "")
         {
+            BrokerSecurityOptions security = Settings.Instance.GetBrokerSecurityOptions(isAlt);
             string publisherName = Settings.Instance.PublisherName;
             string clientId = publisherName + clientIdSuffix;
 
             // create MQTT password
-            if (Settings.Instance.CreateBrokerSASToken)
+            if (security.CreateSASToken)
             {
                 // create SAS token as password
                 TimeSpan sinceEpoch = DateTime.UtcNow - new DateTime(1970, 1, 1);
@@ -417,42 +421,29 @@
             }
 
             MqttClientOptionsBuilder clientOptions = new MqttClientOptionsBuilder()
-                    .WithTcpServer(brokerUrl, (int?)brokerPort)
                     .WithClientId(clientId)
-                    .WithTlsOptions(BuildTlsOptions(Settings.Instance.UseTLS, Settings.Instance.AllowUntrustedBrokerCertificate))
                     .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
                     .WithTimeout(TimeSpan.FromSeconds(10))
                     .WithKeepAlivePeriod(TimeSpan.FromSeconds(100))
-                    .WithCleanSession(true) // clear existing subscriptions
-                    .WithCredentials(username, password);
+                    .WithCleanSession(true); // clear existing subscriptions
 
-            if (brokerPort == 443)
-            {
-                clientOptions = new MqttClientOptionsBuilder()
-                    .WithWebSocketServer(o => o.WithUri(brokerUrl))
-                    .WithClientId(clientId)
-                    .WithTlsOptions(BuildTlsOptions(Settings.Instance.UseTLS, Settings.Instance.AllowUntrustedBrokerCertificate))
-                    .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
-                    .WithTimeout(TimeSpan.FromSeconds(10))
-                    .WithKeepAlivePeriod(TimeSpan.FromSeconds(100))
-                    .WithCleanSession(true) // clear existing subscriptions
-                    .WithCredentials(username, password);
-            }
+            // port 443 selects the websocket transport, which requires a ws:// or wss:// URL
+            bool useWebSocket = (brokerPort == 443) && brokerUrl.StartsWith("ws", StringComparison.OrdinalIgnoreCase) && brokerUrl.Contains("://", StringComparison.Ordinal);
 
-            if (Settings.Instance.UseUACertAuth || Settings.Instance.UseCustomCertAuth)
+            clientOptions = useWebSocket
+                ? clientOptions.WithWebSocketServer(o => o.WithUri(brokerUrl))
+                : clientOptions.WithTcpServer(brokerUrl, (int?)brokerPort);
+
+            if (security.UseCertAuth)
             {
-                clientOptions = new MqttClientOptionsBuilder()
-                    .WithTcpServer(brokerUrl)
-                    .WithClientId(clientId)
-                    .WithTlsOptions(BuildTlsOptions(true, true, new MqttClientCertificatesProvider(_uAApplication)))
-                    .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
-                    .WithTimeout(TimeSpan.FromSeconds(10))
-                    .WithKeepAlivePeriod(TimeSpan.FromSeconds(100))
-                    .WithCleanSession(true) // clear existing subscriptions
+                return clientOptions
+                    .WithTlsOptions(BuildTlsOptions(true, security.AllowUntrustedCertificate, new MqttClientCertificatesProvider(_uAApplication, security.UseCustomCertAuth)))
                     .WithCredentials(publisherName, string.Empty);
             }
 
-            return clientOptions;
+            return clientOptions
+                .WithTlsOptions(BuildTlsOptions(security.UseTLS, security.AllowUntrustedCertificate))
+                .WithCredentials(username, password);
         }
 
         // Connects a dedicated client to the alt broker for publishing metadata. This mirrors the Kafka client's
@@ -471,7 +462,7 @@
                 return;
             }
 
-            MqttClientOptionsBuilder altClientOptions = BuildClientOptions(brokerUrl, brokerPort, username, password, "-alt");
+            MqttClientOptionsBuilder altClientOptions = BuildClientOptions(isAlt: true, brokerUrl, brokerPort, username, password, "-alt");
 
             _altClient = new MqttClientFactory().CreateMqttClient();
 
@@ -510,7 +501,7 @@
             }
             catch (Exception ex)
             {
-                _logger.LogCritical("Failed to connect to alt MQTT broker: " + ex.Message);
+                _logger.LogCritical("Failed to connect to alt MQTT broker: " + ex.GetBaseException().Message);
 
                 Diagnostics.Singleton.Info.ConnectedToAltBroker = false;
 
@@ -553,7 +544,7 @@
             // when the alt broker is used for metadata and is the same kind (MQTT) as the primary broker, the
             // primary instance routes metadata to its dedicated alt client (mirrors the Kafka client). A separate
             // alt-broker instance (_isAltBroker) always publishes via its own _client.
-            if (!_isAltBroker && Settings.Instance.UseAltBrokerForMetadata && !Settings.Instance.UseKafkaForAlt)
+            if (!_isAltBroker && Settings.Instance.UseAltBrokerForMetadata && Settings.Instance.AltBrokerType == BrokerType.MQTT)
             {
                 if (_altClient == null)
                 {
@@ -616,6 +607,16 @@
                 .Build();
         }
 
+        // Matches the topics created by BuildResponse(). Only the known status codes are checked, as the command
+        // topics may be located below the response topic.
+        private static bool IsResponseTopic(string topic)
+        {
+            string responseTopic = Settings.Instance.BrokerResponseTopic;
+
+            return topic.StartsWith($"{responseTopic}/200/", StringComparison.Ordinal)
+                || topic.StartsWith($"{responseTopic}/500/", StringComparison.Ordinal);
+        }
+
         // parses status from packet properties
         private int? GetStatus(List<MqttUserProperty> properties)
         {
@@ -636,6 +637,12 @@
         // handles all incoming messages
         private async Task HandleMessageAsync(MqttApplicationMessageReceivedEventArgs args)
         {
+            // the command topic may contain wildcards that also match responses, answering those would never end
+            if (IsResponseTopic(args.ApplicationMessage.Topic))
+            {
+                return;
+            }
+
             string requestID = string.Empty;
 
             ResponseModel response = new()

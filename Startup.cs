@@ -10,6 +10,7 @@ namespace Opc.Ua.Cloud.Publisher
     using Microsoft.Extensions.Logging;
     using Opc.Ua.Cloud.Publisher.Configuration;
     using Opc.Ua.Cloud.Publisher.Interfaces;
+    using Opc.Ua.Cloud.Publisher.Models;
     using Radzen;
     using System;
     using System.IO;
@@ -91,15 +92,18 @@ namespace Opc.Ua.Cloud.Publisher
 
             services.AddSingleton<KafkaClient>();
             services.AddSingleton<MQTTClient>();
+            services.AddSingleton<NATSClient>();
 
-            services.AddSingleton<Settings.BrokerResolver>(serviceProvider => key =>
+            services.AddSingleton<Settings.BrokerResolver>(serviceProvider => brokerType =>
             {
-                switch (key)
+                switch (brokerType)
                 {
-                    case "MQTT":
+                    case BrokerType.MQTT:
                         return serviceProvider.GetService<MQTTClient>();
-                    case "Kafka":
+                    case BrokerType.Kafka:
                         return serviceProvider.GetService<KafkaClient>();
+                    case BrokerType.NATS:
+                        return serviceProvider.GetService<NATSClient>();
                     default:
                         return null;
                 }
@@ -172,26 +176,18 @@ namespace Opc.Ua.Cloud.Publisher
                     // create our app
                     await uaApp.CreateAsync().ConfigureAwait(false);
 
-                    IBrokerClient broker;
+                    IBrokerClient broker = brokerResolver(Settings.Instance.BrokerType);
                     IBrokerClient altBroker;
-                    if (Settings.Instance.UseKafka)
-                    {
-                        broker = brokerResolver("Kafka");
-                    }
-                    else
-                    {
-                        broker = brokerResolver("MQTT");
-                    }
 
                     // connect to broker
                     await broker.ConnectAsync().ConfigureAwait(false);
 
                     // check if we need a second broker (for receiving UA over MQTT,
                     // or for sending metadata via a different broker kind than the primary)
-                    bool altKindDiffersForMetadata = Settings.Instance.UseAltBrokerForMetadata && (Settings.Instance.UseKafkaForAlt != Settings.Instance.UseKafka);
+                    bool altKindDiffersForMetadata = Settings.Instance.UseAltBrokerForMetadata && (Settings.Instance.AltBrokerType != Settings.Instance.BrokerType);
                     if (altKindDiffersForMetadata)
                     {
-                        altBroker = brokerResolver(Settings.Instance.UseKafkaForAlt ? "Kafka" : "MQTT");
+                        altBroker = brokerResolver(Settings.Instance.AltBrokerType);
                         await altBroker.ConnectAsync(true).ConfigureAwait(false);
 
                         if (altKindDiffersForMetadata)

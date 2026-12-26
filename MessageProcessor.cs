@@ -391,6 +391,11 @@ namespace Opc.Ua.Cloud.Publisher
             }
         }
 
+        // the alternative broker may be reachable while the primary one isn't, and vice versa
+        private static bool IsMetadataBrokerConnected => Settings.Instance.UseAltBrokerForMetadata
+            ? Diagnostics.Singleton.Info.ConnectedToAltBroker
+            : Diagnostics.Singleton.Info.ConnectedToBroker;
+
         private async void SendMetadataOnTimerAsync(object state)
         {
             // Capture the timer once: Dispose() (see Stop()) nulls the field, and this method is
@@ -424,7 +429,7 @@ namespace Opc.Ua.Cloud.Publisher
                     // don't even attempt the batch while the broker is down: with one metadata message per
                     // DataSetWriter this loop can be hundreds/thousands of publishes, which would just produce
                     // an equal number of failures and log entries
-                    if (!Diagnostics.Singleton.Info.ConnectedToBroker)
+                    if (!IsMetadataBrokerConnected)
                     {
                         _logger.LogInformation("Skipping sending {count} metadata message(s) as the broker is not connected.", currentMessages.Length);
                     }
@@ -436,7 +441,7 @@ namespace Opc.Ua.Cloud.Publisher
                         foreach (KeyValuePair<ushort, string> metadataMessage in currentMessages)
                         {
                             // stop early if the connection drops part way through the batch
-                            if (!Diagnostics.Singleton.Info.ConnectedToBroker)
+                            if (!IsMetadataBrokerConnected)
                             {
                                 _logger.LogInformation("Aborting metadata batch after {sent} of {total} message(s) as the broker connection was lost.", sent, currentMessages.Length);
                                 break;

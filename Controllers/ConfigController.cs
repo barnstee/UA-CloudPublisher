@@ -4,6 +4,7 @@ namespace Opc.Ua.Cloud.Publisher.Controllers
     using Microsoft.AspNetCore.Http;
     using Microsoft.AspNetCore.Mvc;
     using Opc.Ua.Cloud.Publisher.Interfaces;
+    using Opc.Ua.Cloud.Publisher.Models;
     using System;
     using System.IO;
     using System.Security.Cryptography.X509Certificates;
@@ -21,16 +22,7 @@ namespace Opc.Ua.Cloud.Publisher.Controllers
         public ConfigController(Settings.BrokerResolver brokerResolver, IMessageProcessor messageProcessor, IMessagePublisher messagePublisher)
         {
             _brokerResolver = brokerResolver;
-
-            if (Settings.Instance.UseKafka)
-            {
-                _brokerClient = _brokerResolver("Kafka");
-            }
-            else
-            {
-                _brokerClient = _brokerResolver("MQTT");
-            }
-
+            _brokerClient = _brokerResolver(Settings.Instance.BrokerType);
             _messageProcessor = messageProcessor;
             _messagePublisher = messagePublisher;
         }
@@ -103,38 +95,33 @@ namespace Opc.Ua.Cloud.Publisher.Controllers
                 Settings.Instance = settings;
                 Settings.Instance.Save();
 
-                if (Settings.Instance.UseKafka)
+                // disconnect all other broker kinds, so that a previously selected broker doesn't keep
+                // receiving commands or updating the connection status
+                foreach (BrokerType brokerType in Enum.GetValues<BrokerType>())
                 {
-                    _brokerClient = _brokerResolver("Kafka");
+                    if (brokerType != Settings.Instance.BrokerType)
+                    {
+                        await _brokerResolver(brokerType).DisconnectAsync().ConfigureAwait(false);
+                    }
                 }
-                else
-                {
-                    _brokerClient = _brokerResolver("MQTT");
-                }
+
+                _brokerClient = _brokerResolver(Settings.Instance.BrokerType);
+
+                // check if we need a second broker (for receiving UA over MQTT,
+                // or for sending metadata via a different broker kind than the primary)
+                bool altKindDiffersForMetadata = Settings.Instance.UseAltBrokerForMetadata && (Settings.Instance.AltBrokerType != Settings.Instance.BrokerType);
+                _alternativeBrokerClient = altKindDiffersForMetadata ? _brokerResolver(Settings.Instance.AltBrokerType) : null;
+
+                // update the routing before connecting, so that no metadata is sent to the primary broker in the meantime
+                _messagePublisher.ApplyNewClient(_brokerClient);
+                _messagePublisher.ApplyAltClient(_alternativeBrokerClient);
 
                 // reconnect to broker with new settings
                 await _brokerClient.ConnectAsync().ConfigureAwait(false);
 
-                // check if we need a second broker (for receiving UA over MQTT,
-                // or for sending metadata via a different broker kind than the primary)
-                bool altKindDiffersForMetadata = Settings.Instance.UseAltBrokerForMetadata && (Settings.Instance.UseKafkaForAlt != Settings.Instance.UseKafka);
-                if (altKindDiffersForMetadata)
+                if (_alternativeBrokerClient != null)
                 {
-                    _alternativeBrokerClient = _brokerResolver(Settings.Instance.UseKafkaForAlt ? "Kafka" : "MQTT");
                     await _alternativeBrokerClient.ConnectAsync(true).ConfigureAwait(false);
-
-                    if (altKindDiffersForMetadata)
-                    {
-                        _messagePublisher.ApplyAltClient(_alternativeBrokerClient);
-                    }
-                }
-
-                _messagePublisher.ApplyNewClient(_brokerClient);
-
-                // when the alt broker is no longer used for metadata, drop any prior alt client routing
-                if (!altKindDiffersForMetadata)
-                {
-                    _messagePublisher.ApplyAltClient(null);
                 }
 
                 // clear metadata message cache

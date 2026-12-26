@@ -232,7 +232,7 @@
     {
         var list = new List<(string, string, uint, string, bool, string, string)>();
 
-        string kind = Settings.Instance.UseKafka ? "Kafka" : "MQTT";
+        string kind = Settings.Instance.BrokerType.ToString();
         bool primaryConfigured = !string.IsNullOrEmpty(Settings.Instance.BrokerUrl);
         if (primaryConfigured)
         {
@@ -252,7 +252,7 @@
             list.Add((kind, Settings.Instance.BrokerUrl, Settings.Instance.BrokerPort, primaryTopic, false, css, text));
         }
 
-        string altkind = Settings.Instance.UseKafkaForAlt ? "Kafka" : "MQTT";
+        string altkind = Settings.Instance.AltBrokerType.ToString();
         bool altUsed = Settings.Instance.UseAltBrokerForMetadata;
         if (altUsed && !string.IsNullOrEmpty(Settings.Instance.AltBrokerUrl))
         {

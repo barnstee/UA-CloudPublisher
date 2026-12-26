@@ -7,6 +7,8 @@ namespace Opc.Ua.Cloud.Publisher.Interfaces
     {
         Task ConnectAsync(bool altBroker = false);
 
+        Task DisconnectAsync();
+
         Task PublishAsync(byte[] payload);
 
         Task PublishMetadataAsync(byte[] metadata, IReadOnlyDictionary<string, string> cloudEventAttributes = null);
